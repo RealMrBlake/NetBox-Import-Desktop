@@ -15,6 +15,9 @@ vSphere and Proxmox VE, HPE/Aruba switches and Windows clients in NetBox.
 
 - Customer profiles with NetBox target, virtualisation sources and switch
   credentials; switch between them in the sidebar
+- Export a profile to a `.nbprofile` file and import it on another computer or
+  Windows account; credentials are either left out or encrypted with a password
+  (scrypt + AES-GCM)
 - Automatic saving; passwords, tokens and secrets are encrypted with Windows DPAPI
 - All network access runs in the background — the window stays responsive and
   operations can be cancelled

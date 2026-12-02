@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGridLayout,
@@ -93,6 +94,66 @@ def ask_text(parent, title, text, default="", validator=None, ok_text="OK"):
             dialog.show_error(problem)
             return
         result["value"] = value
+        QDialog.accept(dialog)
+
+    dialog.accept = accept
+    return result.get("value") if dialog.exec() == QDialog.Accepted else None
+
+
+def ask_profile_export(parent, name):
+    """Return ``None`` (cancelled), ``""`` (without secrets) or the export password."""
+    dialog = _Dialog(parent, "Profil exportieren",
+                     f"Kundenprofil „{name}“ als Datei speichern, z. B. für einen anderen Rechner oder Kollegen.",
+                     width=460)
+    include = checkbox("Zugangsdaten einschließen (mit Passwort verschlüsselt)", True,
+                       tooltip="NetBox-Token, Agent-Schlüssel, Quellen-, Switch- und SNMP-Passwörter.")
+    first = PasswordField("Passwort (mind. 8 Zeichen)")
+    second = PasswordField("Passwort wiederholen")
+    include.toggled.connect(first.setEnabled)
+    include.toggled.connect(second.setEnabled)
+    for widget in (include, first, second, dialog.error_banner):
+        dialog.root.addWidget(widget)
+    buttons, _ok = form_dialog_buttons(dialog, "Exportieren …")
+    dialog.root.addWidget(buttons)
+    result = {}
+
+    def accept():
+        password = first.text() if include.isChecked() else ""
+        problem = None
+        if include.isChecked() and len(password) < 8:
+            problem = "Das Passwort muss mindestens 8 Zeichen lang sein."
+        elif include.isChecked() and password != second.text():
+            problem = "Die Passwörter stimmen nicht überein."
+        if problem:
+            dialog.show_error(problem)
+            return
+        result["value"] = password
+        QDialog.accept(dialog)
+
+    dialog.accept = accept
+    return result.get("value") if dialog.exec() == QDialog.Accepted else None
+
+
+def ask_password(parent, title, text, ok_text="OK", skip_text=None):
+    """Return the password, ``""`` when skipped, or ``None`` when cancelled."""
+    dialog = _Dialog(parent, title, text, width=440)
+    field = PasswordField("Passwort")
+    dialog.root.addWidget(field)
+    dialog.root.addWidget(dialog.error_banner)
+    buttons, _ok = form_dialog_buttons(dialog, ok_text)
+    result = {}
+    if skip_text:
+        def skip():
+            result["value"] = ""
+            QDialog.accept(dialog)
+        buttons.addButton(button(skip_text, on_click=skip), QDialogButtonBox.ResetRole)
+    dialog.root.addWidget(buttons)
+
+    def accept():
+        if not field.text():
+            dialog.show_error("Bitte das Passwort eingeben.")
+            return
+        result["value"] = field.text()
         QDialog.accept(dialog)
 
     dialog.accept = accept

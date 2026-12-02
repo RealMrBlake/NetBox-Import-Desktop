@@ -135,6 +135,14 @@ class AppState(QObject):
         self.switch_profile(name)
         self.save_now()
 
+    def add_profile(self, profile):
+        """Add a complete profile (e.g. from an import file) and open it."""
+        self.profiles[profile["name"]] = profile
+        self.profiles_changed.emit()
+        self.active = ""
+        self.switch_profile(profile["name"])
+        self.save_now()
+
     def rename_profile(self, old, new):
         if old not in self.profiles or new in self.profiles:
             return

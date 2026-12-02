@@ -4,6 +4,7 @@ from PySide6.QtCore import QSettings, QSize, Qt
 from PySide6.QtGui import QAction, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QFileDialog,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -21,7 +22,8 @@ from PySide6.QtWidgets import (
 from netbox_sync import APP_NAME, APP_VERSION
 from netbox_sync.ui import widgets
 from netbox_sync.ui.actions import Actions
-from netbox_sync.ui.dialogs import ask_text
+from netbox_sync.core import profile_transfer
+from netbox_sync.ui.dialogs import ask_password, ask_profile_export, ask_text
 from netbox_sync.ui.icons import icon
 from netbox_sync.ui.pages.access_points import AccessPointsPage
 from netbox_sync.ui.pages.clients import ClientsPage
@@ -189,11 +191,16 @@ class MainWindow(QMainWindow):
             "new": QAction("Neues Profil …", self, triggered=self.new_profile),
             "duplicate": QAction("Duplizieren …", self, triggered=self.duplicate_profile),
             "rename": QAction("Umbenennen …", self, triggered=self.rename_profile),
+            "export": QAction("Exportieren …", self, triggered=self.export_profile),
+            "import": QAction("Importieren …", self, triggered=self.import_profile),
             "delete": QAction("Löschen …", self, triggered=self.delete_profile),
         }
         menu.addAction(self.profile_actions["new"])
         menu.addAction(self.profile_actions["duplicate"])
         menu.addAction(self.profile_actions["rename"])
+        menu.addSeparator()
+        menu.addAction(self.profile_actions["export"])
+        menu.addAction(self.profile_actions["import"])
         menu.addSeparator()
         menu.addAction(self.profile_actions["delete"])
         self.profile_menu = menu
@@ -372,7 +379,7 @@ class MainWindow(QMainWindow):
         self.profile_combo.setCurrentText(self.state.active)
         self.profile_combo.blockSignals(False)
         has_profile = self.state.profile is not None
-        for key in ("duplicate", "rename", "delete"):
+        for key in ("duplicate", "rename", "export", "delete"):
             self.profile_actions[key].setEnabled(has_profile)
         for key in ("connections", "vms", "switches", "clients", "aps", "printers", "ipam"):
             self.nav_buttons[key].setEnabled(has_profile)
@@ -416,6 +423,63 @@ class MainWindow(QMainWindow):
                         validator=self._validate_name(current), ok_text="Umbenennen")
         if name and name != current:
             self.state.rename_profile(current, name)
+
+    def export_profile(self):
+        name = self.state.active
+        if not name:
+            return
+        password = ask_profile_export(self, name)
+        if password is None:
+            return
+        safe = "".join(char if char.isalnum() or char in "-_ " else "_" for char in name).strip() or "profil"
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Profil exportieren", f"{safe}{profile_transfer.FILE_SUFFIX}",
+            f"Kundenprofil (*{profile_transfer.FILE_SUFFIX})")
+        if not path:
+            return
+        self.state.save_now()
+        try:
+            data = profile_transfer.build_profile_export(self.state.profile, password or None)
+            profile_transfer.write_profile_export(path, data)
+        except OSError as error:
+            widgets.error(self, "Export fehlgeschlagen", str(error))
+            return
+        self.toast(f"Profil „{name}“ exportiert" + (" (mit Zugangsdaten)" if password else " (ohne Zugangsdaten)"))
+
+    def import_profile(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "Profil importieren", "",
+            f"Kundenprofil (*{profile_transfer.FILE_SUFFIX});;Alle Dateien (*)")
+        if not path:
+            return
+        try:
+            data = profile_transfer.read_profile_export(path)
+        except (OSError, profile_transfer.ProfileTransferError) as error:
+            widgets.error(self, "Datei kann nicht geladen werden", str(error))
+            return
+        name = (data["profile"].get("name") or "").strip() or "Importiert"
+        if name in self.state.profiles:
+            name = ask_text(self, "Profil importieren",
+                            f"Ein Profil „{name}“ existiert bereits. Unter welchem Namen soll es angelegt werden?",
+                            f"{name} (Import)", validator=self._validate_name(), ok_text="Weiter")
+            if not name:
+                return
+        profile = None
+        if profile_transfer.has_secrets(data):
+            while profile is None:
+                password = ask_password(self, "Zugangsdaten entschlüsseln",
+                                        "Der Export enthält verschlüsselte Zugangsdaten. Passwort des Exports eingeben.",
+                                        ok_text="Importieren", skip_text="Ohne Zugangsdaten")
+                if password is None:
+                    return
+                try:
+                    profile = profile_transfer.profile_from_export(data, name, password or None)
+                except profile_transfer.ProfileTransferError as error:
+                    widgets.error(self, "Import fehlgeschlagen", str(error))
+        else:
+            profile = profile_transfer.profile_from_export(data, name)
+        self.state.add_profile(profile)
+        self.toast(f"Profil „{name}“ importiert", "info")
 
     def delete_profile(self):
         name = self.state.active
