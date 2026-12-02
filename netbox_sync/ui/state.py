@@ -52,6 +52,7 @@ class AppState(QObject):
         self.switch_failed_raw = {}
         self.clients = []
         self.clients_loaded_at = None
+        self.clients_collected = False   # table shows the background agent inventory
         self.client_engine = None
         # Logon from the Windows credential prompt; memory only, per profile.
         self.client_credential = None

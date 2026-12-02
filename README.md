@@ -247,6 +247,18 @@ vSphere and Proxmox VE, HPE/Aruba switches and Windows clients in NetBox.
   transfer of [NetBox Utilities](https://git.mrblake.cc/MrBlake/Netbox-Utilities),
   so both can run side by side; its **Client Software Übersicht** shows the
   result. Without netbox-slm the option is skipped with a log message
+- **Background collection**: a range scan only reaches clients that are switched
+  on. "Jetzt sammeln" / "Automatisch sammeln …" keep every client that ever
+  answered in a per-profile inventory
+  (`%APPDATA%\NetBox VM Import\agent-inventory\<profile>.json`) with first and
+  last seen time. "Automatisch sammeln …" registers a Windows scheduled task
+  (every N minutes, default 10, also without a signed-in user) that runs
+  `NetBoxSynchronizer.exe --collect --profile "<profile>"` without GUI; it must
+  run under the account that saved the profile (DPAPI). Log:
+  `logs\agent-collector.log`. "Gesammelte anzeigen" loads the inventory into the
+  table – offline clients included – with the filter "Neu gefunden"; exporting
+  or transferring clears the "new" mark. `--interval MINUTES` keeps the process
+  running instead of exiting after one run.
 
 ### Offline mode (without NetBox)
 

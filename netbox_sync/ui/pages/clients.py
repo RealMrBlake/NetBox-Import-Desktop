@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from netbox_sync.core import agent_client
+from netbox_sync.core import agent_client, agent_collector
 from netbox_sync.core.client_sync import clean_manufacturer
 from netbox_sync.core.clients import WINRM_HTTP_PORT, WINRM_HTTPS_PORT, os_label, os_version_label
 from netbox_sync.ui import widgets
@@ -60,6 +60,10 @@ def _date(timestamp):
     return time.strftime("%d.%m.%Y", time.localtime(timestamp)) if timestamp else ""
 
 
+def _datetime(timestamp):
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(timestamp)) if timestamp else ""
+
+
 def _tooltip(row):
     lines = [row["name"] + (f" ({row['host']})" if row.get("host") and row["host"] != row["name"] else "")]
     if row.get("message"):
@@ -79,6 +83,8 @@ def _tooltip(row):
         ("Software", f"{row['software_count']} Programme (laut Agent)" if row.get("software_count") else ""),
         ("Datenträger", ", ".join(f"{disk['model']} ({disk['size'] / 1e9:.0f} GB)" for disk in row.get("disks") or [])),
         ("AD", (row.get("ad") or {}).get("dn")),
+        ("Erstmals gesehen", _datetime(row.get("first_seen"))),
+        ("Zuletzt gesehen", _datetime(row.get("last_seen"))),
     ):
         if value:
             lines.append(f"{caption}: {value}")
@@ -214,6 +220,7 @@ class ClientsPage(Page):
         self.status_filter.addItem("Alle Zustände", None)
         for key, (text, _token) in STATUS.items():
             self.status_filter.addItem(text, key)
+        self.status_filter.addItem("Neu gefunden (Hintergrund)", "found")
         self.netbox_filter = QComboBox()
         for text, value in (("NetBox: alle", None), ("Nur neue", "new"), ("Nur vorhandene", "existing")):
             self.netbox_filter.addItem(text, value)
@@ -223,7 +230,8 @@ class ClientsPage(Page):
         card.add(bar)
 
         columns = [
-            Column("name", "Name", 170, tooltip=_tooltip),
+            Column("name", "Name", 170, tooltip=_tooltip,
+                   color=lambda row: "accent" if row.get("new_found") else None),
             Column("netbox", "NetBox", 90, value=self._netbox_state,
                    color=lambda row: "accent" if self._netbox_state(row) == "Neu" else "text_muted"),
             Column("status", "Status", 150, value=lambda row: STATUS.get(row["status"], ("?", ""))[0],
@@ -245,6 +253,13 @@ class ClientsPage(Page):
                    tooltip=lambda row: "Doppelklick: vollständige Liste" if row.get("software") else ""),
             Column("last_logon", "AD-Anmeldung", 105, value=lambda row: _date((row.get("ad") or {}).get("last_logon")),
                    sort=lambda row: (row.get("ad") or {}).get("last_logon") or 0),
+            Column("first_seen", "Erstmals gesehen", 125, value=lambda row: _datetime(row.get("first_seen")),
+                   sort=lambda row: row.get("first_seen") or 0,
+                   color=lambda row: "accent" if row.get("new_found") else "text_muted",
+                   tooltip=lambda row: "Neu gefunden – noch nicht exportiert oder übertragen"
+                   if row.get("new_found") else ""),
+            Column("last_seen", "Zuletzt gesehen", 125, value=lambda row: _datetime(row.get("last_seen")),
+                   sort=lambda row: row.get("last_seen") or 0),
         ]
         self.model = RowTableModel(columns, checkable=True, row_id=lambda row: row["id"])
         self.proxy = FilterProxy(self.model)
@@ -287,6 +302,7 @@ class ClientsPage(Page):
         self.use_ssl.toggled.connect(lambda value: self._save(use_ssl=value))
         self.agent_targets.textChanged.connect(lambda: self._save(agent_targets=self.agent_targets.toPlainText()))
         self.agent_port.valueChanged.connect(lambda value: self._save(agent_port=value))
+        self.collect_interval.valueChanged.connect(lambda value: self._save(collect_interval=value))
         self.agent_networks.editingFinished.connect(
             lambda: self._save(agent_networks=self.agent_networks.text().strip()))
         self.search.textChanged.connect(self.proxy.set_text)
@@ -312,6 +328,7 @@ class ClientsPage(Page):
         options = self.state.client_options
         controls = (self.ad_server, self.ad_base, self.only_enabled, self.include_servers, self.max_age, self.hosts,
                     self.current_user, self.use_ssl, self.agent_targets, self.agent_port, self.agent_networks,
+                    self.collect_interval,
                     *self.mode_buttons.values())
         for widget in controls:
             widget.blockSignals(True)
@@ -328,6 +345,7 @@ class ClientsPage(Page):
             self.agent_targets.setPlainText(options.get("agent_targets", ""))
         self.agent_port.setValue(int(options.get("agent_port") or agent_client.DEFAULT_PORT))
         self.agent_networks.setText(options.get("agent_networks", ""))
+        self.collect_interval.setValue(int(options.get("collect_interval") or agent_collector.DEFAULT_INTERVAL))
         mode = options.get("mode", "ad")
         self.mode_buttons.get(mode, self.mode_buttons["ad"]).setChecked(True)
         for widget in controls:
@@ -390,6 +408,30 @@ class ClientsPage(Page):
         grid.addWidget(self.agent_port, 2, 1, Qt.AlignLeft)
         grid.addWidget(label("Freigegebene Netze"), 2, 2)
         grid.addWidget(self.agent_networks, 2, 3, 1, 3)
+        collector = QHBoxLayout()
+        collector.setSpacing(8)
+        self.collect_interval = QSpinBox()
+        self.collect_interval.setRange(5, 1440)
+        self.collect_interval.setSuffix(" min")
+        self.collect_interval.setPrefix("alle ")
+        self.collect_interval.setFixedWidth(110)
+        self.collect_interval.setToolTip("Abstand der automatischen Sammlung durch die Windows-Aufgabenplanung")
+        self.collect_status = label("", muted=True)
+        self.collect_status.setWordWrap(True)
+        self.collect_now_button = button("Jetzt sammeln", "play", on_click=self.collect_now,
+                                         tooltip="Ziele einmal abfragen und erreichte Clients ins Inventar "
+                                                 "übernehmen")
+        self.collect_show_button = button("Gesammelte anzeigen", "list", on_click=self.show_collected,
+                                          tooltip="Alle jemals erreichten Clients anzeigen – auch wenn sie "
+                                                  "gerade ausgeschaltet sind")
+        self.collect_task_button = button("Automatisch sammeln …", "clock", on_click=self.toggle_collect_task)
+        collector.addWidget(self.collect_interval)
+        collector.addWidget(self.collect_status, 1)
+        collector.addWidget(self.collect_now_button)
+        collector.addWidget(self.collect_show_button)
+        collector.addWidget(self.collect_task_button)
+        grid.addWidget(label("Hintergrund"), 3, 0)
+        grid.addLayout(collector, 3, 1, 1, 5)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         return self.agent_panel
@@ -455,6 +497,87 @@ class ClientsPage(Page):
         self.window.toast("config.json gespeichert – zusammen mit agent.exe per Intune oder GPO verteilen.",
                           "success")
 
+    # ------------------------------------------------------------------
+    # Background collection
+    # ------------------------------------------------------------------
+
+    def _update_collector(self):
+        profile = self.state.profile
+        if profile is None:
+            return
+        data = agent_collector.load_inventory(agent_collector.inventory_path(profile["name"]))
+        total = len(data["clients"])
+        new = sum(1 for item in data["clients"].values() if item.get("new_found"))
+        task = agent_collector.task_status(profile["name"])
+        parts = []
+        if task:
+            parts.append(f"Aufgabe aktiv, alle {task['interval']} min" if task["enabled"] else "Aufgabe deaktiviert")
+        else:
+            parts.append("Keine automatische Sammlung")
+        if data.get("updated"):
+            parts.append(f"zuletzt {_datetime(data['updated'])}")
+        parts.append(f"{total} im Inventar" + (f", {new} neu" if new else ""))
+        self.collect_status.setText(" · ".join(parts))
+        self.collect_task_button.setText("Automatik entfernen" if task else "Automatisch sammeln …")
+        self.collect_show_button.setText(f"Gesammelte anzeigen ({new} neu)" if new else "Gesammelte anzeigen")
+
+    def collect_now(self):
+        self.agent_targets.textChanged.emit()
+        self.actions.collect_now()
+
+    def show_collected(self):
+        self.actions.show_collected()
+        if self.state.clients_collected and any(row.get("new_found") for row in self.state.clients):
+            self.status_filter.setCurrentIndex(self.status_filter.findData("found"))
+
+    def toggle_collect_task(self):
+        profile = self.state.profile
+        if profile is None:
+            return
+        name = profile["name"]
+        if agent_collector.task_status(name):
+            if not widgets.confirm(self.window, "Automatische Sammlung entfernen?",
+                                   "Die geplante Aufgabe wird gelöscht. Das bisher gesammelte Inventar bleibt "
+                                   "erhalten.", "Entfernen", destructive=True):
+                return
+            try:
+                agent_collector.remove_task(name)
+            except Exception as error:  # noqa: BLE001 - COM errors are shown to the user
+                widgets.error(self.window, "Aufgabe nicht entfernt", str(error))
+            self._update_collector()
+            return
+        if not profile.get("agent_key") or not self.state.client_options.get("agent_targets", "").strip():
+            widgets.message(self.window, "Agent-Schlüssel und Ziele nötig",
+                            "Bitte zuerst den Agent-Schlüssel und die Ziele (IP-Bereiche) eintragen.", "info")
+            return
+        interval = self.collect_interval.value()
+        if not widgets.confirm(
+                self.window, "Automatisch sammeln?",
+                f"Die Windows-Aufgabenplanung startet den NetBox Synchronizer alle {interval} Minuten ohne "
+                f"Oberfläche und sammelt das Inventar aller erreichbaren Agenten für das Profil „{name}“ – auch "
+                "wenn niemand angemeldet ist.\n\nIm nächsten Schritt das Kennwort des Windows-Kontos eingeben, unter "
+                "dem die Aufgabe läuft. Es muss dasselbe Konto sein, das dieses Profil gespeichert hat (die "
+                "Schlüssel sind für dieses Konto verschlüsselt). Das Kennwort speichert nur Windows.",
+                "Weiter"):
+            return
+        user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".strip("\\")
+        try:
+            credential = ask_credentials(self.window, user)
+        except Exception as error:  # noqa: BLE001
+            widgets.error(self.window, "Anmeldung nicht möglich", str(error))
+            return
+        if credential is None:
+            return
+        self.state.save_now()
+        try:
+            agent_collector.install_task(name, interval, credential.username, credential.password)
+        except Exception as error:  # noqa: BLE001 - COM errors are shown to the user
+            widgets.error(self.window, "Aufgabe nicht angelegt",
+                          f"{error}\n\nDas Konto braucht das Recht „Anmelden als Stapelverarbeitungsauftrag“.")
+            return
+        self._update_collector()
+        self.window.toast(f"Automatische Sammlung alle {interval} Minuten eingerichtet.", "success")
+
     def _current_user_toggled(self, value):
         self._save(use_current_user=value)
         self._update_account()
@@ -509,16 +632,25 @@ class ClientsPage(Page):
         if offline and self.netbox_filter.currentIndex():
             self.netbox_filter.setCurrentIndex(0)
         rows = self.state.clients
+        for key in ("first_seen", "last_seen"):
+            self.table.setColumnHidden(self._column(key), not self.state.clients_collected)
+        self._update_collector()
         self.stack.setCurrentIndex(1 if rows else 0)
         self.help_banner.setVisible(not rows)
         self.model.set_rows(rows)
         self._apply_filters()
         self.scan_button.setText("Erneut abfragen" if rows else "Abfragen")
 
+    def _column(self, key):
+        return next(index for index, column in enumerate(self.model.columns) if column.key == key)
+
     def _apply_filters(self, *_args):
         status = self.status_filter.currentData()
         netbox_state = self.netbox_filter.currentData()
-        self.proxy.set_predicate("status", (lambda row: row["status"] == status) if status else None)
+        if status == "found":
+            self.proxy.set_predicate("status", lambda row: bool(row.get("new_found")))
+        else:
+            self.proxy.set_predicate("status", (lambda row: row["status"] == status) if status else None)
         if netbox_state:
             wanted = "Neu" if netbox_state == "new" else "Vorhanden"
             self.proxy.set_predicate("netbox", lambda row: self._netbox_state(row) == wanted)

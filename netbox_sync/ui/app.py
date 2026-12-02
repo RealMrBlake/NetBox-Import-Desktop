@@ -50,6 +50,11 @@ def install_excepthook(window_getter):
 
 
 def main():
+    if "--collect" in sys.argv[1:]:
+        # Headless agent collection for the Windows task scheduler – no Qt needed.
+        from netbox_sync.core.agent_collector import run_cli
+
+        return run_cli(sys.argv[1:])
     if sys.platform == "win32":
         import ctypes
         try:

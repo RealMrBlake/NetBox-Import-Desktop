@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFileDialog
 
-from netbox_sync.core import agent_client, backups, exchange, lancom, netbox
+from netbox_sync.core import agent_client, agent_collector, backups, exchange, lancom, netbox
 from netbox_sync.core.client_sync import ClientSyncEngine
 from netbox_sync.core.clients import ClientScanError, expand_targets, new_row, query_ad, scan_clients
 from netbox_sync.core.config import known_hosts_path
@@ -262,6 +262,8 @@ class Actions:
         parts += [f"{len(data['clients'])} Client(s)"] if data["clients"] else []
         logger({"vms": "vm", "clients": "client"}.get(kind, "switch")).log(25, "Exportiert: %s → %s", ", ".join(parts), path)
         self.window.toast(f"{' und '.join(parts)} exportiert")
+        if clients:
+            self.mark_collected_done(clients)
 
     def _open_export(self):
         path, _filter = QFileDialog.getOpenFileName(
@@ -304,6 +306,7 @@ class Actions:
             return
         self.state.clients = sorted(data["clients"], key=lambda item: item["name"].casefold())
         self.state.clients_loaded_at = time.time()
+        self.state.clients_collected = False
         self.state.clients_changed.emit()
         logger("client").log(25, "%d Client(s) aus Datei geladen", len(self.state.clients))
         self.window.toast(f"{len(self.state.clients)} Client(s) aus Datei geladen")
@@ -731,6 +734,7 @@ class Actions:
                     unique[row["id"]] = row
             self.state.clients = sorted(unique.values(), key=lambda item: item["name"].casefold())
             self.state.clients_loaded_at = time.time()
+            self.state.clients_collected = False
             self.state.clients_changed.emit()
             counts = {status: sum(1 for row in scanned if row["status"] == status)
                       for status in ("ok", "offline", "error")}
@@ -818,6 +822,7 @@ class Actions:
 
         def success(report):
             self.state.client_engine = engine
+            self.mark_collected_done(rows)
             self.state.clients_changed.emit()
             text = (f"{report['devices_created']} Geräte angelegt, {report['devices_updated']} aktualisiert, "
                     f"{report['interfaces_created']} Schnittstellen, {report['ips_created']} IP-Adressen"
@@ -835,3 +840,73 @@ class Actions:
 
         self.tasks.run(work, title="Clients übertragen", area="client", on_success=success,
                        on_error=self._netbox_failed)
+
+    # ------------------------------------------------------------------
+    # Background agent collection
+    # ------------------------------------------------------------------
+
+    def collected_path(self):
+        return agent_collector.inventory_path((self.state.profile or {}).get("name", ""))
+
+    def show_collected(self, quiet=False):
+        """Load the inventory collected in the background into the client table."""
+        if self.state.profile is None:
+            return
+        data = agent_collector.load_inventory(self.collected_path())
+        if not data["clients"]:
+            if not quiet:
+                widgets.message(self.window, "Noch nichts gesammelt",
+                                "Für dieses Profil wurden noch keine Clients im Hintergrund gesammelt. „Jetzt "
+                                "sammeln“ oder die Hintergrund-Sammlung einrichten.", "info")
+            return
+        self.state.clients = agent_collector.rows(data)
+        self.state.clients_loaded_at = data.get("updated") or time.time()
+        self.state.clients_collected = True
+        self.state.clients_changed.emit()
+        new = sum(1 for row in self.state.clients if row.get("new_found"))
+        if not quiet:
+            self.window.toast(f"{len(self.state.clients)} gesammelte Client(s) geladen, {new} neu gefunden")
+        if not self.state.offline and self.state.netbox_configured() and self.state.client_engine is None:
+            self.load_client_devices()
+
+    def collect_now(self):
+        profile = self.state.profile
+        if profile is None:
+            return
+        profile = dict(profile, clients=dict(self.state.client_options))
+        parallel = max(32, int(self.state.settings.get("parallel_wmi", 8)))
+        path = self.collected_path()
+
+        def work(ctx):
+            return agent_collector.collect(profile, parallel, path, ctx.log, lambda: ctx.cancelled)
+
+        def success(summary):
+            self.show_collected(quiet=True)
+            self.window.toast(f"{summary['ok']} Client(s) erreicht, {len(summary['new'])} neu, "
+                              f"{summary['total']} im Inventar", "success")
+
+        def failed(error):
+            widgets.error(self.window, "Sammeln fehlgeschlagen", str(error),
+                          None if isinstance(error, agent_collector.CollectError)
+                          else getattr(error, "traceback_text", None))
+
+        self.tasks.run(work, title="Agent-Inventar sammeln", area="client", on_success=success, on_error=failed)
+
+    def mark_collected_done(self, rows):
+        """Exported or transferred clients are no longer "new found"."""
+        ids = {row["id"] for row in rows if row.get("new_found")}
+        if not ids or self.state.profile is None:
+            return
+        try:
+            agent_collector.mark_done(self.collected_path(), ids)
+        except OSError as error:
+            logger("client").warning("Agent-Inventar nicht aktualisiert: %s", error)
+        for row in self.state.clients:
+            if row["id"] in ids:
+                row["new_found"] = False
+
+    def remove_collected(self, rows):
+        ids = [row["id"] for row in rows]
+        agent_collector.remove(self.collected_path(), ids)
+        self.state.clients = [row for row in self.state.clients if row["id"] not in set(ids)]
+        self.state.clients_changed.emit()

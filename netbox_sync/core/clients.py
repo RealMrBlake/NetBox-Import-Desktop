@@ -35,6 +35,7 @@ DEFAULT_CLIENT_OPTIONS = {
     "agent_targets": "",
     "agent_port": 8731,
     "agent_networks": "",         # allowed_networks written into the agent configuration
+    "collect_interval": 10,       # minutes between background agent collections (scheduled task)
     # Last choices in the NetBox transfer dialog.
     "netbox_site": None,
     "netbox_role": "Client",
