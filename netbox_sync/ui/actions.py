@@ -866,7 +866,7 @@ class Actions:
         new = sum(1 for row in self.state.clients if row.get("new_found"))
         if not quiet:
             self.window.toast(f"{len(self.state.clients)} gesammelte Client(s) geladen, {new} neu gefunden")
-        if not self.state.offline and self.state.netbox_configured() and self.state.client_engine is None:
+        if not quiet and not self.state.offline and self.state.netbox_configured()                 and self.state.client_engine is None:
             self.load_client_devices()
 
     def collect_now(self):

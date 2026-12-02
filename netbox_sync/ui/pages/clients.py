@@ -3,7 +3,7 @@ import json
 import os
 import time
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -314,6 +314,12 @@ class ClientsPage(Page):
         self.state.profile_switched.connect(self.refresh)
         self.state.settings_changed.connect(self.refresh)
         self.state.netbox_changed.connect(self.refresh)
+        # The scheduled task writes the inventory in another process: pick up its runs.
+        self._collector_updated = None
+        self.collector_timer = QTimer(self)
+        self.collector_timer.setInterval(20_000)
+        self.collector_timer.timeout.connect(self._poll_collector)
+        self.collector_timer.start()
         self.load_options()
         self.refresh()
 
@@ -501,11 +507,21 @@ class ClientsPage(Page):
     # Background collection
     # ------------------------------------------------------------------
 
+    def _poll_collector(self):
+        profile = self.state.profile
+        if profile is None or not self.isVisible() or self.state.client_options.get("mode") != "agent":
+            return
+        before = self._collector_updated
+        self._update_collector()
+        if self._collector_updated != before and self.state.clients_collected and not self.tasks.busy:
+            self.actions.show_collected(quiet=True)  # keeps the ticked rows
+
     def _update_collector(self):
         profile = self.state.profile
         if profile is None:
             return
         data = agent_collector.load_inventory(agent_collector.inventory_path(profile["name"]))
+        self._collector_updated = data.get("updated")
         total = len(data["clients"])
         new = sum(1 for item in data["clients"].values() if item.get("new_found"))
         task = agent_collector.task_status(profile["name"])
