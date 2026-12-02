@@ -328,8 +328,15 @@ class ClientSyncEngine:
             report["errors"].append(f"{client['name']}: Software – {error}")
             return [f"Software fehlgeschlagen: {error}"]
 
+    def tenant_id(self, name):
+        """NetBox ID of a tenant name (case-insensitive), ``None`` if unknown."""
+        return next((tenant_id for tenant_name, tenant_id in self.tenants
+                     if tenant_name.casefold() == (name or "").strip().casefold()), None)
+
     def sync(self, clients, site_id, role_id, tenant_id=None, interfaces=True, update_existing=True, dry_run=True,
-             progress=_noop, cancelled=lambda: False, software=False):
+             progress=_noop, cancelled=lambda: False, software=False, tenant_names=None):
+        """``tenant_names`` maps client ids to tenant names (rules); others get ``tenant_id``."""
+        tenant_names = tenant_names or {}
         self._planned = set()
         self.software = software
         report = self.new_report()
@@ -337,9 +344,19 @@ class ClientSyncEngine:
             if cancelled():
                 break
             progress(index, len(clients), client["name"])
+            client_tenant = tenant_id
+            wanted = tenant_names.get(client.get("id"))
+            if wanted:
+                client_tenant = self.tenant_id(wanted)
+                if client_tenant is None:
+                    report["errors"].append(f"{client['name']}: Mandant „{wanted}“ gibt es in NetBox nicht – "
+                                            "übersprungen.")
+                    continue
             try:
-                changes = self.sync_client(client, site_id, role_id, tenant_id, interfaces, update_existing,
+                changes = self.sync_client(client, site_id, role_id, client_tenant, interfaces, update_existing,
                                            dry_run, report)
+                if wanted:
+                    changes.insert(0, f"Mandant {wanted} (Zuordnungsregel)")
             except Exception as error:  # noqa: BLE001 - keep going with the other clients
                 report["errors"].append(f"{client['name']}: {error}")
                 self.log(f"{client['name']}: {error}", "error")

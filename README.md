@@ -259,6 +259,15 @@ vSphere and Proxmox VE, HPE/Aruba switches and Windows clients in NetBox.
   table – offline clients included – with the filter "Neu gefunden"; exporting
   or transferring clears the "new" mark. `--interval MINUTES` keeps the process
   running instead of exiting after one run.
+- **Tenant rules** ("Mandanten-Zuordnung …"): one rule per line,
+  `<IP network | IP range | name pattern> = <NetBox tenant>`, e.g.
+  `10.1.0.0/16 = Kunde Nord`, `192.168.5.10-20 = Kunde Süd`, `HH-* = Hamburg`.
+  IP rules check the target address and all client IPs, name patterns use
+  `*`, `?` and `[0-9]` (case-insensitive); the first matching line wins. The
+  table shows the tenant per client, exports carry it, and the NetBox transfer
+  uses it per client (the dialog tenant becomes the default for clients without
+  a match). Clients whose tenant does not exist in NetBox are skipped with a
+  message; existing devices keep a tenant they already have.
 
 ### Offline mode (without NetBox)
 

@@ -22,9 +22,15 @@ from PySide6.QtWidgets import (
 
 from netbox_sync.core import agent_client, agent_collector
 from netbox_sync.core.client_sync import clean_manufacturer
-from netbox_sync.core.clients import WINRM_HTTP_PORT, WINRM_HTTPS_PORT, os_label, os_version_label
+from netbox_sync.core.clients import (
+    WINRM_HTTP_PORT,
+    WINRM_HTTPS_PORT,
+    effective_tenant,
+    os_label,
+    os_version_label,
+)
 from netbox_sync.ui import widgets
-from netbox_sync.ui.client_dialogs import ClientSoftwareDialog
+from netbox_sync.ui.client_dialogs import ClientDetailDialog, ClientSoftwareDialog, TenantRulesDialog
 from netbox_sync.ui.client_help import ClientHelpDialog
 from netbox_sync.ui.icons import icon
 from netbox_sync.ui.theme import theme
@@ -230,13 +236,16 @@ class ClientsPage(Page):
         card.add(bar)
 
         columns = [
-            Column("name", "Name", 170, tooltip=_tooltip,
+            Column("name", "Name", 170, tooltip=lambda row: _tooltip(row) + "\n\nDoppelklick: alle Details",
                    color=lambda row: "accent" if row.get("new_found") else None),
             Column("netbox", "NetBox", 90, value=self._netbox_state,
                    color=lambda row: "accent" if self._netbox_state(row) == "Neu" else "text_muted"),
             Column("status", "Status", 150, value=lambda row: STATUS.get(row["status"], ("?", ""))[0],
                    dot=lambda row: STATUS.get(row["status"], ("", "text_faint"))[1],
                    tooltip=lambda row: row.get("message") or STATUS.get(row["status"], ("",))[0]),
+            Column("tenant", "Mandant", 130, value=self._tenant,
+                   tooltip=lambda row: "Aus der Mandanten-Zuordnung" if self._tenant(row) else
+                   "Keine Regel passt – bei der Übertragung gilt der Standard-Mandant"),
             Column("manufacturer", "Hersteller", 110, value=lambda row: clean_manufacturer(row.get("manufacturer"))),
             Column("model", "Modell", 190),
             Column("serial", "Seriennummer", 120),
@@ -438,6 +447,14 @@ class ClientsPage(Page):
         collector.addWidget(self.collect_task_button)
         grid.addWidget(label("Hintergrund"), 3, 0)
         grid.addLayout(collector, 3, 1, 1, 5)
+        tenants = QHBoxLayout()
+        tenants.setSpacing(8)
+        self.tenant_status = label("", muted=True)
+        tenants.addWidget(self.tenant_status, 1)
+        tenants.addWidget(button("Mandanten-Zuordnung …", "building", on_click=self.edit_tenant_rules,
+                                 tooltip="IP-Bereiche und Namensschemata einem NetBox-Mandanten zuordnen"))
+        grid.addWidget(label("Mandanten"), 4, 0)
+        grid.addLayout(tenants, 4, 1, 1, 5)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         return self.agent_panel
@@ -515,6 +532,27 @@ class ClientsPage(Page):
         self._update_collector()
         if self._collector_updated != before and self.state.clients_collected and not self.tasks.busy:
             self.actions.show_collected(quiet=True)  # keeps the ticked rows
+
+    def _update_tenant_status(self):
+        rules = self.actions.tenant_rules()
+        if not rules:
+            self.tenant_status.setText("Keine Zuordnung – alle Clients erhalten den Mandanten aus dem "
+                                       "Übertragungsdialog.")
+            return
+        tenants = sorted({tenant for _kind, _matcher, tenant in rules}, key=str.casefold)
+        self.tenant_status.setText(f"{len(rules)} Regel(n) für {len(tenants)} Mandant(en): "
+                                   + ", ".join(tenants[:6]) + (" …" if len(tenants) > 6 else ""))
+
+    def edit_tenant_rules(self):
+        if self.state.profile is None:
+            return
+        dialog = TenantRulesDialog(self.window, self.state.client_options.get("tenant_rules", ""),
+                                   self.state.clients)
+        if dialog.exec():
+            self._save(tenant_rules=dialog.text)
+            self._update_tenant_status()
+            self.model.refresh()
+            self._apply_filters()
 
     def _update_collector(self):
         profile = self.state.profile
@@ -651,6 +689,7 @@ class ClientsPage(Page):
         for key in ("first_seen", "last_seen"):
             self.table.setColumnHidden(self._column(key), not self.state.clients_collected)
         self._update_collector()
+        self._update_tenant_status()
         self.stack.setCurrentIndex(1 if rows else 0)
         self.help_banner.setVisible(not rows)
         self.model.set_rows(rows)
@@ -679,7 +718,13 @@ class ClientsPage(Page):
         if self.model.columns[index.column()].key == "software" and row.get("software"):
             self.show_software(row)
             return
-        self.model.set_checked({row["id"]}, row["id"] not in self.model.checked)
+        self.show_details(row)
+
+    def show_details(self, row):
+        ClientDetailDialog(self.window, dict(row, tenant=self._tenant(row) or ""), self._netbox_state(row)).exec()
+
+    def _tenant(self, row):
+        return effective_tenant(row, self.actions.tenant_rules()) or ""
 
     def show_software(self, row):
         ClientSoftwareDialog(self.window, dict(row, scanned_text=time.strftime(
@@ -691,6 +736,7 @@ class ClientsPage(Page):
             return
         row = self.proxy.row_at(index)
         menu = QMenu(self)
+        menu.addAction(icon("info", theme.color("text_muted")), "Details anzeigen …", lambda: self.show_details(row))
         action = menu.addAction(icon("list", theme.color("text_muted")), "Software anzeigen …",
                                 lambda: self.show_software(row))
         action.setEnabled(bool(row.get("software")))

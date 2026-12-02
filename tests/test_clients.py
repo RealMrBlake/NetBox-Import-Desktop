@@ -348,3 +348,53 @@ def test_nul_characters_are_stripped_and_user_is_in_the_report():
     row = apply_scan({"name": "PC01"}, raw, now=0)
     assert row["software"][0]["publisher"] == "Microsoft"
     assert "- **Zuletzt angemeldet:** FIRMA\max" in inventory_report(row)
+
+
+# --------------------------------------------------------------------------
+# Tenant rules
+# --------------------------------------------------------------------------
+
+def test_tenant_rules_match_networks_ranges_and_name_patterns():
+    from netbox_sync.core.clients import effective_tenant, match_tenant, parse_tenant_rules
+
+    rules = parse_tenant_rules("""
+        # comment
+        10.1.0.0/16 = Nord
+        192.168.5.10-20 = Süd
+        HH-* = Hamburg   # inline comment
+        *-nb?? = Außendienst
+    """)
+    assert match_tenant({"name": "PC1", "host": "10.1.2.3"}, rules) == "Nord"
+    assert match_tenant({"name": "PC1", "host": "192.168.5.15"}, rules) == "Süd"
+    assert match_tenant({"name": "PC1", "host": "192.168.5.21"}, rules) is None
+    assert match_tenant({"name": "HH-PC07", "host": "172.16.0.1"}, rules) == "Hamburg"
+    assert match_tenant({"name": "MUC-NB01", "host": "x"}, rules) == "Außendienst"
+    # an interface address counts as well, the first matching line wins
+    row = {"name": "HH-PC08", "host": "hh-pc08.firma.local",
+           "interfaces": [{"ips": ["10.1.9.9/24"]}]}
+    assert match_tenant(row, rules) == "Nord"
+    assert effective_tenant({"name": "X", "host": "1.2.3.4", "tenant": "Datei"}, rules) == "Datei"
+
+
+@pytest.mark.parametrize("text", ["10.0.0.0/33 = A", "ohne gleich", "10.0.0.9-1 = A", " = A"])
+def test_tenant_rules_report_bad_lines(text):
+    from netbox_sync.core.clients import parse_tenant_rules
+
+    with pytest.raises(ClientScanError, match="Zeile 1"):
+        parse_tenant_rules(text)
+
+
+def test_sync_uses_tenant_per_client_and_skips_unknown_tenants():
+    nb, client = _setup()
+    nb.tenancy.tenants.records.append(Record(id=11, name="Kunde Nord"))
+    engine = ClientSyncEngine(nb)
+    engine.load_targets()
+    other = dict(client, name="PC02", id="pc02", serial="X2")
+    missing = dict(client, name="PC03", id="pc03", serial="X3")
+    report = engine.sync([client, other, missing], 1, 2, tenant_id=5, dry_run=False,
+                         tenant_names={"pc01": "kunde nord", "pc03": "Gibt es nicht"})
+    devices = {device.name: device for device in nb.dcim.devices.records}
+    assert devices["PC01"].tenant == 11
+    assert devices["PC02"].tenant == 5
+    assert "PC03" not in devices
+    assert any("Gibt es nicht" in text for text in report["errors"])

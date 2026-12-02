@@ -11,7 +11,15 @@ from PySide6.QtWidgets import QFileDialog
 
 from netbox_sync.core import agent_client, agent_collector, backups, exchange, lancom, netbox
 from netbox_sync.core.client_sync import ClientSyncEngine
-from netbox_sync.core.clients import ClientScanError, expand_targets, new_row, query_ad, scan_clients
+from netbox_sync.core.clients import (
+    ClientScanError,
+    effective_tenant,
+    expand_targets,
+    new_row,
+    parse_tenant_rules,
+    query_ad,
+    scan_clients,
+)
 from netbox_sync.core.config import known_hosts_path
 from netbox_sync.core.netbox import NetBoxError, related_id, related_name
 from netbox_sync.core.switches import (
@@ -251,6 +259,9 @@ class Actions:
             f"NetBox-Synchronizer-Export (*{exchange.FILE_SUFFIX});;JSON (*.json)")
         if not path:
             return
+        if clients:
+            rules = self.tenant_rules()
+            clients = [dict(row, tenant=effective_tenant(row, rules) or "") for row in clients]
         data = exchange.build_export(vms, switches, (self.state.profile or {}).get("name", ""), clients)
         try:
             exchange.write_export(path, data)
@@ -626,6 +637,13 @@ class Actions:
     # Windows clients
     # ------------------------------------------------------------------
 
+    def tenant_rules(self):
+        """Parsed tenant rules of the profile; invalid text counts as no rules (the editor validates)."""
+        try:
+            return parse_tenant_rules(self.state.client_options.get("tenant_rules", ""))
+        except ClientScanError:
+            return []
+
     def _client_credential(self):
         if self.state.client_options.get("use_current_user"):
             return None
@@ -782,7 +800,9 @@ class Actions:
                                     "In NetBox ist noch kein Standort (Site) angelegt. Geräte brauchen einen Standort.",
                                     "warning")
                     return
-                dialog = ClientTargetDialog(self.window, engine, self.state.client_options, len(rows))
+                assigned = {row["id"]: tenant for row in rows
+                            if (tenant := effective_tenant(row, self.tenant_rules()))}
+                dialog = ClientTargetDialog(self.window, engine, self.state.client_options, len(rows), assigned)
                 if not dialog.exec():
                     return
                 choice = dialog.result
@@ -790,6 +810,7 @@ class Actions:
                     netbox_site=choice["site_id"], netbox_role=choice["role_name"], netbox_tenant=choice["tenant_id"],
                     sync_interfaces=choice["interfaces"], update_existing=choice["update_existing"],
                     sync_software=choice["software"])
+                choice["tenant_names"] = assigned
                 self._preview_clients(engine, rows, choice)
             QTimer.singleShot(0, ask)
 
@@ -800,7 +821,8 @@ class Actions:
     def _run_client_sync(engine, rows, choice, ctx, dry_run, role_id=None):
         return engine.sync(rows, choice["site_id"], role_id or choice["role_id"], choice["tenant_id"],
                            choice["interfaces"], choice["update_existing"], dry_run=dry_run,
-                           progress=ctx.progress, cancelled=lambda: ctx.cancelled, software=choice.get("software", False))
+                           progress=ctx.progress, cancelled=lambda: ctx.cancelled, software=choice.get("software", False),
+                           tenant_names=choice.get("tenant_names"))
 
     def _preview_clients(self, engine, rows, choice):
         def show(report):

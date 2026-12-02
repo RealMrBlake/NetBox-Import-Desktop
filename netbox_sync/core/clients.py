@@ -7,6 +7,7 @@ authentication uses Kerberos/Negotiate with either the signed-in user or
 credentials from the Windows logon prompt. No helper processes are started.
 """
 
+import fnmatch
 import ipaddress
 import os
 import re
@@ -35,7 +36,9 @@ DEFAULT_CLIENT_OPTIONS = {
     "agent_targets": "",
     "agent_port": 8731,
     "agent_networks": "",         # allowed_networks written into the agent configuration
-    "collect_interval": 10,       # minutes between background agent collections (scheduled task)
+    "collect_interval": 10,
+    # Tenant rules, one per line: "<IP network | range | name pattern> = <NetBox tenant>".
+    "tenant_rules": "",       # minutes between background agent collections (scheduled task)
     # Last choices in the NetBox transfer dialog.
     "netbox_site": None,
     "netbox_role": "Client",
@@ -345,6 +348,83 @@ def os_version_label(row):
     if display and build:
         return f"{display} (Build {build})"
     return display or (f"Build {build}" if build else (row.get("ad") or {}).get("os_version", ""))
+
+
+# --------------------------------------------------------------------------
+# Tenant rules
+# --------------------------------------------------------------------------
+
+def parse_tenant_rules(text):
+    """Rules ``[(kind, matcher, tenant)]`` from lines like ``10.0.10.0/24 = Kunde A`` or ``HH-* = Hamburg``.
+
+    ``kind`` is ``net`` (matcher = list of networks) or ``name`` (matcher = lower-case glob).
+    The first matching line wins. Raises :class:`ClientScanError` with the line number on errors.
+    """
+    rules = []
+    for number, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise ClientScanError(f"Zeile {number}: „Muster = Mandant“ erwartet.")
+        pattern, tenant = (part.strip() for part in line.split("=", 1))
+        if not pattern or not tenant:
+            raise ClientScanError(f"Zeile {number}: Muster und Mandant dürfen nicht leer sein.")
+        rules.append(_rule(pattern, tenant, number))
+    return rules
+
+
+def _rule(pattern, tenant, number):
+    try:
+        if "/" in pattern:
+            return "net", [ipaddress.ip_network(pattern, strict=False)], tenant
+        if is_ip(pattern):
+            return "net", [ipaddress.ip_network(pattern)], tenant
+        if re.fullmatch(r"[\d.]+-[\d.]+", pattern):
+            first, last = pattern.split("-", 1)
+            if "." not in last:
+                last = first.rsplit(".", 1)[0] + "." + last
+            start, end = ipaddress.ip_address(first), ipaddress.ip_address(last)
+            if start.version != end.version or end < start:
+                raise ValueError(pattern)
+            return "net", list(ipaddress.summarize_address_range(start, end)), tenant
+    except ValueError as error:
+        raise ClientScanError(f"Zeile {number}: „{pattern}“ ist kein gültiges Netz bzw. kein gültiger Bereich.") \
+            from error
+    return "name", pattern.casefold(), tenant
+
+
+def client_addresses(row):
+    addresses = []
+    for value in [row.get("host", "")] + [ip.split("/")[0] for interface in row.get("interfaces") or []
+                                           for ip in interface.get("ips") or []]:
+        try:
+            addresses.append(ipaddress.ip_address(value))
+        except ValueError:
+            continue
+    return addresses
+
+
+def match_tenant(row, rules):
+    """Tenant name of the first matching rule, ``None`` without a match."""
+    names = {row.get("name", "").casefold(), row.get("host", "").casefold(),
+             row.get("host", "").split(".")[0].casefold()} - {""}
+    addresses = None
+    for kind, matcher, tenant in rules:
+        if kind == "name":
+            if any(fnmatch.fnmatchcase(name, matcher) for name in names):
+                return tenant
+        else:
+            addresses = client_addresses(row) if addresses is None else addresses
+            if any(address in network for address in addresses for network in matcher
+                   if address.version == network.version):
+                return tenant
+    return None
+
+
+def effective_tenant(row, rules):
+    """Rule match first, then a tenant that came with the row (e.g. from an export file)."""
+    return match_tenant(row, rules) or row.get("tenant") or None
 
 
 # --------------------------------------------------------------------------
