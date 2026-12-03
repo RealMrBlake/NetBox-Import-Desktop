@@ -19,6 +19,7 @@ class AppState(QObject):
     vms_changed = Signal()
     switches_changed = Signal()        # switch list or discovery results
     clients_changed = Signal()         # Windows client scan results
+    clients_done = Signal(list)        # ids of exported or transferred clients
     save_failed = Signal(str)
 
     def __init__(self, store=None):

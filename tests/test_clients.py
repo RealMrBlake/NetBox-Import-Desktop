@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from fake_netbox import FakeNetBox, Record
 
@@ -398,3 +400,24 @@ def test_sync_uses_tenant_per_client_and_skips_unknown_tenants():
     assert devices["PC02"].tenant == 5
     assert "PC03" not in devices
     assert any("Gibt es nicht" in text for text in report["errors"])
+
+
+def test_sync_uses_site_per_tenant_and_reports_finished_clients():
+    nb, client = _setup()
+    nb.tenancy.tenants.records += [Record(id=11, name="Nord"), Record(id=12, name="Süd")]
+    nb.dcim.sites.records += [Record(id=21, name="nord", tenant=None),
+                              Record(id=22, name="Lager", tenant=SimpleNamespace(id=12))]
+    engine = ClientSyncEngine(nb)
+    engine.load_targets()
+    assert engine.suggest_site("Nord") == 21
+    assert engine.suggest_site("Süd") == 22
+    assert engine.suggest_site("Süd", remembered=21) == 21
+    assert engine.suggest_site("Unbekannt") is None
+    rows = [dict(client, id="a", name="A", serial="A1"), dict(client, id="b", name="B", serial="B1"),
+            dict(client, id="c", name="C", serial="C1")]
+    report = engine.sync(rows, None, 2, dry_run=False, tenant_names={"a": "Nord", "b": "Süd", "c": "Fehlt"},
+                         tenant_sites={"nord": 21, "süd": 22})
+    devices = {device.name: device for device in nb.dcim.devices.records}
+    assert (devices["A"].site, devices["A"].tenant) == (21, 11)
+    assert (devices["B"].site, devices["B"].tenant) == (22, 12)
+    assert report["done"] == ["a", "b"]

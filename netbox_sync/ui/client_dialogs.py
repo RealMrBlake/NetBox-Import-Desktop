@@ -9,6 +9,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QPlainTextEdit,
@@ -367,7 +368,11 @@ class TenantRulesDialog(_Dialog):
 
 
 class ClientTargetDialog(_Dialog):
-    """Choose site, role and tenant for the new devices."""
+    """Choose site, role and tenant for the new devices.
+
+    Clients with a tenant rule get one site per tenant; site and default tenant are only
+    asked for when there are clients without a rule.
+    """
 
     def __init__(self, parent, engine, options, count, assigned=None):
         assigned = assigned or {}
@@ -375,12 +380,17 @@ class ClientTargetDialog(_Dialog):
                          f"{count} Client(s) werden als Geräte angelegt bzw. aktualisiert. Hersteller, Gerätetypen "
                          "und Plattformen werden bei Bedarf automatisch erstellt.", width=560)
         self.result = None
+        self.needs_default = len(assigned) < count
         form = QFormLayout()
         form.setHorizontalSpacing(18)
         form.setVerticalSpacing(10)
         self.site = SearchableComboBox("Standort wählen …")
         self.site.set_items(engine.sites, options.get("netbox_site"))
-        form.addRow("Standort *", self.site)
+        self.tenant = SearchableComboBox("Mandant wählen …")
+        self.tenant.set_items(list(engine.tenants), options.get("netbox_tenant"))
+        if self.needs_default:
+            form.addRow("Standort (übrige) *" if assigned else "Standort *", self.site)
+            form.addRow("Standard-Mandant *" if assigned else "Mandant *", self.tenant)
         self.role = SearchableComboBox("Rolle wählen oder neuen Namen eingeben …")
         self.role.set_items(engine.roles)
         remembered = options.get("netbox_role") or "Client"
@@ -393,19 +403,18 @@ class ClientTargetDialog(_Dialog):
             else:
                 self.role.setEditText(remembered)
         form.addRow("Geräterolle *", self.role)
-        self.tenant = SearchableComboBox("Mandant wählen …")
-        self.tenant.set_items(list(engine.tenants), options.get("netbox_tenant"))
-        form.addRow("Standard-Mandant *" if assigned else "Mandant *", self.tenant)
         self.root.addLayout(form)
+        self.tenant_sites = {}
         if assigned:
             names = sorted(set(assigned.values()), key=str.casefold)
             known = {name.casefold() for name, _id in engine.tenants}
             missing = [name for name in names if name.casefold() not in known]
             self.root.addWidget(Banner(
                 f"{len(assigned)} von {count} Client(s) erhalten ihren Mandanten über die Mandanten-Zuordnung "
-                f"({', '.join(names)}); der Standard-Mandant gilt für die übrigen."
+                f"({', '.join(names)})" + ("; der Standard-Mandant gilt für die übrigen." if self.needs_default else ".")
                 + (f" In NetBox fehlt: {', '.join(missing)} – diese Clients werden übersprungen." if missing else ""),
                 "warning" if missing else "info"))
+            self._add_tenant_sites(engine, options.get("tenant_sites") or {}, assigned, known)
         self.interfaces = checkbox("Netzwerkkarten, MAC- und IP-Adressen übernehmen",
                                    options.get("sync_interfaces", True),
                                    tooltip="Legt fehlende Schnittstellen an und ordnet IP-Adressen zu (globale "
@@ -430,26 +439,68 @@ class ClientTargetDialog(_Dialog):
         buttons, _ok = form_dialog_buttons(self, "Änderungen berechnen")
         self.root.addWidget(buttons)
 
+    def showEvent(self, event):
+        # Wrapped labels make Qt underestimate the height, which would squeeze the fields.
+        super().showEvent(event)
+        self.root.invalidate()
+        self.resize(self.width(), max(self.height(), self.root.totalHeightForWidth(self.width())))
+
+    def _add_tenant_sites(self, engine, remembered, assigned, known):
+        """One site field per tenant that the rules assign."""
+        counts, titles = {}, {}
+        for name in assigned.values():
+            key = name.casefold()
+            if key in known:
+                counts[key] = counts.get(key, 0) + 1
+                titles.setdefault(key, name)
+        if not counts:
+            return
+        panel = QWidget()
+        form = QFormLayout(panel)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(18)
+        form.setVerticalSpacing(10)
+        for key in sorted(counts):
+            field = SearchableComboBox("Standort wählen …")
+            field.set_items(engine.sites, engine.suggest_site(titles[key], remembered.get(key)))
+            form.addRow(f"{titles[key]} ({counts[key]}) *", field)
+            self.tenant_sites[key] = field
+        self.root.addWidget(label("Standort je Mandant", muted=True))
+        if len(counts) > 6:
+            area = QScrollArea()
+            area.setWidgetResizable(True)
+            area.setFrameShape(QFrame.NoFrame)
+            area.setMinimumHeight(240)
+            area.setWidget(panel)
+            panel = area
+        self.root.addWidget(panel)
+
     def accept(self):
-        site = self.site.valid_data()
+        site = self.site.valid_data() if self.needs_default else None
+        tenant_sites = {key: field.valid_data() for key, field in self.tenant_sites.items()}
+        for key, field in self.tenant_sites.items():
+            _mark_invalid(field, tenant_sites[key] is None)
         role_text = self.role.currentText().strip()
         role = self.role.valid_data()
         _mark_invalid(self.site, site is None)
-        tenant = self.tenant.valid_data()
+        tenant = self.tenant.valid_data() if self.needs_default else None
         _mark_invalid(self.role, not role_text)
         _mark_invalid(self.tenant, tenant is None)
-        if site is None:
+        if None in tenant_sites.values():
+            self.show_error("Bitte für jeden Mandanten einen vorhandenen Standort auswählen.")
+            return
+        if site is None and self.needs_default:
             self.show_error("Bitte einen vorhandenen Standort auswählen.")
             return
         if not role_text:
             self.show_error("Bitte eine Geräterolle auswählen oder einen Namen für eine neue Rolle eingeben.")
             return
-        if tenant is None:
+        if tenant is None and self.needs_default:
             self.show_error("Bitte einen Mandanten auswählen – alle Objekte in NetBox brauchen einen Mandanten.")
             return
         self.result = {
             "site_id": site, "role_id": role, "role_name": role_text,
-            "tenant_id": tenant,
+            "tenant_id": tenant, "tenant_sites": tenant_sites,
             "interfaces": self.interfaces.isChecked(), "update_existing": self.update_existing.isChecked(),
             "software": self.software.isChecked(),
         }

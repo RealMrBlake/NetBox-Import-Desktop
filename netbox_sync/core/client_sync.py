@@ -139,6 +139,7 @@ class ClientSyncEngine:
         self.nb = nb
         self.log = log
         self.sites = []
+        self.site_tenants = {}
         self.roles = []
         self.tenants = []
         self.existing = {}
@@ -156,7 +157,9 @@ class ClientSyncEngine:
 
     def load_targets(self):
         self.log("Lade Standorte, Rollen, Mandanten und Geräte aus NetBox …")
-        self.sites = sorted(((item.name, item.id) for item in self.nb.dcim.sites.all()), key=lambda x: x[0].casefold())
+        sites = list(self.nb.dcim.sites.all())
+        self.sites = sorted(((item.name, item.id) for item in sites), key=lambda x: x[0].casefold())
+        self.site_tenants = {item.id: related_id(item, "tenant") for item in sites}
         self.roles = sorted(((item.name, item.id) for item in self.nb.dcim.device_roles.all()),
                             key=lambda x: x[0].casefold())
         self.tenants = sorted(((item.name, item.id) for item in self.nb.tenancy.tenants.all()),
@@ -240,7 +243,8 @@ class ClientSyncEngine:
     def new_report():
         return {"devices_created": 0, "devices_updated": 0, "devices_unchanged": 0, "objects_created": 0,
                 "interfaces_created": 0, "ips_created": 0, "assets_created": 0, "assets_updated": 0,
-                "software_installed": 0, "software_removed": 0, "changes": [], "errors": [], "items": []}
+                "software_installed": 0, "software_removed": 0, "changes": [], "errors": [], "items": [],
+                "done": []}  # ids of the clients that were processed without an error
 
     # ------------------------------------------------------------------
     # netbox-inventory plugin (asset management)
@@ -333,10 +337,27 @@ class ClientSyncEngine:
         return next((tenant_id for tenant_name, tenant_id in self.tenants
                      if tenant_name.casefold() == (name or "").strip().casefold()), None)
 
+    def suggest_site(self, tenant_name, remembered=None):
+        """Site for a tenant: the remembered one, one of the same name or the tenant's only site."""
+        if any(site_id == remembered for _name, site_id in self.sites):
+            return remembered
+        wanted = tenant_name.strip().casefold()
+        same_name = next((site_id for name, site_id in self.sites if name.casefold() == wanted), None)
+        if same_name is not None:
+            return same_name
+        tenant_id = self.tenant_id(tenant_name)
+        owned = [site_id for site_id, owner in self.site_tenants.items() if owner == tenant_id and owner is not None]
+        return owned[0] if len(owned) == 1 else None
+
     def sync(self, clients, site_id, role_id, tenant_id=None, interfaces=True, update_existing=True, dry_run=True,
-             progress=_noop, cancelled=lambda: False, software=False, tenant_names=None):
-        """``tenant_names`` maps client ids to tenant names (rules); others get ``tenant_id``."""
+             progress=_noop, cancelled=lambda: False, software=False, tenant_names=None,
+             tenant_sites=None):
+        """``tenant_names`` maps client ids to tenant names (rules); others get ``tenant_id``.
+
+        ``tenant_sites`` maps lower-case tenant names to site ids; others get ``site_id``.
+        """
         tenant_names = tenant_names or {}
+        tenant_sites = tenant_sites or {}
         self._planned = set()
         self.software = software
         report = self.new_report()
@@ -346,6 +367,7 @@ class ClientSyncEngine:
             progress(index, len(clients), client["name"])
             client_tenant = tenant_id
             wanted = tenant_names.get(client.get("id"))
+            client_site = tenant_sites.get((wanted or "").casefold(), site_id)
             if wanted:
                 client_tenant = self.tenant_id(wanted)
                 if client_tenant is None:
@@ -353,7 +375,7 @@ class ClientSyncEngine:
                                             "übersprungen.")
                     continue
             try:
-                changes = self.sync_client(client, site_id, role_id, client_tenant, interfaces, update_existing,
+                changes = self.sync_client(client, client_site, role_id, client_tenant, interfaces, update_existing,
                                            dry_run, report)
                 if wanted:
                     changes.insert(0, f"Mandant {wanted} (Zuordnungsregel)")
@@ -362,6 +384,7 @@ class ClientSyncEngine:
                 self.log(f"{client['name']}: {error}", "error")
                 continue
             report["items"].append((client["name"], changes))
+            report["done"].append(client.get("id"))
         return report
 
     def sync_client(self, client, site_id, role_id, tenant_id, interfaces, update_existing, dry_run, report):

@@ -318,6 +318,7 @@ class ClientsPage(Page):
         self.status_filter.currentIndexChanged.connect(self._apply_filters)
         self.netbox_filter.currentIndexChanged.connect(self._apply_filters)
         self.model.checked_changed.connect(self._update_selection)
+        self.state.clients_done.connect(lambda ids: self.model.set_checked(ids, False))
         self.state.clients_changed.connect(self.refresh)
         self.state.profile_switched.connect(self.load_options)
         self.state.profile_switched.connect(self.refresh)

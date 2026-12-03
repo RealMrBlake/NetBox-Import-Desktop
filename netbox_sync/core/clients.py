@@ -43,6 +43,7 @@ DEFAULT_CLIENT_OPTIONS = {
     "netbox_site": None,
     "netbox_role": "Client",
     "netbox_tenant": None,
+    "tenant_sites": {},           # lower-case tenant name -> NetBox site ID
     "sync_interfaces": True,
     "update_existing": True,
     "sync_software": False,       # installed software of agent clients as netbox-slm installations

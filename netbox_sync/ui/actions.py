@@ -806,8 +806,11 @@ class Actions:
                 if not dialog.exec():
                     return
                 choice = dialog.result
+                options = self.state.client_options
                 self.state.update_client_options(
-                    netbox_site=choice["site_id"], netbox_role=choice["role_name"], netbox_tenant=choice["tenant_id"],
+                    netbox_site=choice["site_id"] or options.get("netbox_site"), netbox_role=choice["role_name"],
+                    netbox_tenant=choice["tenant_id"] or options.get("netbox_tenant"),
+                    tenant_sites={**(options.get("tenant_sites") or {}), **choice["tenant_sites"]},
                     sync_interfaces=choice["interfaces"], update_existing=choice["update_existing"],
                     sync_software=choice["software"])
                 choice["tenant_names"] = assigned
@@ -822,7 +825,7 @@ class Actions:
         return engine.sync(rows, choice["site_id"], role_id or choice["role_id"], choice["tenant_id"],
                            choice["interfaces"], choice["update_existing"], dry_run=dry_run,
                            progress=ctx.progress, cancelled=lambda: ctx.cancelled, software=choice.get("software", False),
-                           tenant_names=choice.get("tenant_names"))
+                           tenant_names=choice.get("tenant_names"), tenant_sites=choice.get("tenant_sites"))
 
     def _preview_clients(self, engine, rows, choice):
         def show(report):
@@ -844,7 +847,8 @@ class Actions:
 
         def success(report):
             self.state.client_engine = engine
-            self.mark_collected_done(rows)
+            done = set(report["done"])  # failed and skipped clients stay selected and "new found"
+            self.mark_collected_done([row for row in rows if row["id"] in done])
             self.state.clients_changed.emit()
             text = (f"{report['devices_created']} Geräte angelegt, {report['devices_updated']} aktualisiert, "
                     f"{report['interfaces_created']} Schnittstellen, {report['ips_created']} IP-Adressen"
@@ -915,7 +919,8 @@ class Actions:
         self.tasks.run(work, title="Agent-Inventar sammeln", area="client", on_success=success, on_error=failed)
 
     def mark_collected_done(self, rows):
-        """Exported or transferred clients are no longer "new found"."""
+        """Exported or transferred clients are no longer selected nor "new found"."""
+        self.state.clients_done.emit([row["id"] for row in rows])
         ids = {row["id"] for row in rows if row.get("new_found")}
         if not ids or self.state.profile is None:
             return
